@@ -209,7 +209,7 @@ func encodeRouteProgress(routeProgress: RouteProgress,location: CLLocation,rawLo
         "legIndex": routeProgress.legIndex,
         "currentLegDistanceRemaining": routeProgress.currentLegProgress.distanceRemaining,
         "currentLegDistanceTraveled": routeProgress.currentLegProgress.distanceTraveled,
-        "currentStepInstruction": routeProgress.currentLegProgress.currentStep.instructions,
+        "currentStepInstruction": getBannerInstruction(routeProgress: routeProgress),
         "distanceToNextTurn": routeProgress.currentLegProgress.currentStepProgress.distanceRemaining,
         "currentModifier": routeProgress.currentLegProgress.currentStepProgress.step.instructionsDisplayedAlongStep?.last?.primaryInstruction.maneuverDirection.description ?? "",
         "currentModifierType": routeProgress.currentLegProgress.currentStepProgress.step.instructionsDisplayedAlongStep?.last?.primaryInstruction.maneuverType.description ?? "",
@@ -226,6 +226,59 @@ func encodeRouteProgress(routeProgress: RouteProgress,location: CLLocation,rawLo
         }
     }
     return "{}"
+}
+
+func getBannerInstruction(routeProgress: RouteProgress) -> String {
+    let legProgress = routeProgress.currentLegProgress
+    let stepProgress = legProgress.currentStepProgress
+    let currentStep = legProgress.currentStep
+    let upcomingStep = legProgress.upComingStep
+    
+    // Priority 1: Use currentVisualInstruction from bannerInstructions
+    // This contains the next road name or action instruction
+    if let visual = stepProgress.currentVisualInstruction {
+        let text = visual.primaryInstruction.text ?? ""
+        if !text.isEmpty {
+            return text
+        }
+    }
+    
+    // Priority 3: For roundabout/rotary, try to get exit road name from upcoming step
+    if currentStep.maneuverType == .takeRoundabout || currentStep.maneuverType == .takeRotary {
+        if let exitRoadName = upcomingStep?.names?.first, !exitRoadName.isEmpty {
+            return "Lối ra: \(exitRoadName)"
+        }
+        return "Đi theo vòng xoay"
+    }
+    
+    // Priority 4: Use upcoming step's instruction text from bannerInstructions if available
+    if let upcomingBanner = upcomingStep?.instructionsDisplayedAlongStep?.first {
+        let upcomingText = upcomingBanner.primaryInstruction.text ?? ""
+        if !upcomingText.isEmpty {
+            return upcomingText
+        }
+    }
+    
+    // Priority 2: Fallback to directly access first banner instruction from current step
+    // This handles cases where currentVisualInstruction is not yet initialized at routing start
+    if let currentStepBanner = currentStep.instructionsDisplayedAlongStep?.first {
+        let bannerText = currentStepBanner.primaryInstruction.text ?? ""
+        if !bannerText.isEmpty {
+            return bannerText
+        }
+    }
+    
+    // Priority 5: Use upcoming step's name
+    if let upcomingStepName = upcomingStep?.names?.first, !upcomingStepName.isEmpty {
+        return upcomingStepName
+    }
+    
+    // Priority 6: Fallback to current step instructions
+    if !currentStep.instructions.isEmpty {
+        return currentStep.instructions
+    }
+    
+    return ""
 }
 
 func convertStep(steps: [VietMapDirections.RouteStep]) -> Array<Any> {
