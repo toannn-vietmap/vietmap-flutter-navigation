@@ -769,7 +769,8 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
                             mapView!!,
                             vietmapGL!!,
                             routeStyleRes,
-                            "vmadmin_province"
+//                            "vmadmin_province"
+                            "boundary_province"
                         )
         }
 
@@ -930,7 +931,8 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
                             mapView!!,
                             vietmapGL!!,
                             routeStyleRes,
-                            "vmadmin_province"
+//                            "vmadmin_province"
+                            "boundary_province"
                         )
                 }
 
