@@ -1,3 +1,8 @@
+## 4.1.1-pre.7
+* Feat: Improve iOS custom marker management.
+* Fix: Correct direction route coordinate order.
+* Chore: Adjust Android map layer ID.
+* Chore: Update library maps-sdk-navigation to version 2.6.0
 ## 4.1.0
 * Fix 16kb page size error on Android
 * Support multi stop navigation for iOS and Android

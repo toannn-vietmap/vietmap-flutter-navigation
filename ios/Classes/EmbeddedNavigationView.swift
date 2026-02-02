@@ -39,6 +39,13 @@ public class FlutterMapNavigationView : NavigationFactory, FlutterPlatformView
                   let current = routes.first else { navigationMapView?.removeRoutes(); return }
             navigationMapView?.showRoutes(routes)
             navigationMapView?.showWaypoints(current)
+            
+            // Auto-restore markers after showWaypoints (which may remove annotations)
+            for (_, annotation) in listMarker {
+                if let ann = annotation as? MLNAnnotation {
+                    navigationMapView?.addAnnotation(ann)
+                }
+            }
         }
     }
     var currentLocation: CLLocation?
@@ -55,6 +62,7 @@ public class FlutterMapNavigationView : NavigationFactory, FlutterPlatformView
     var markerWidth: Int?
     var markerHeight: Int?
     var listMarker = [Int : Any]()
+    var markerImageData = [Int : (data: Data, width: Int?, height: Int?)]()
     // MARK: - Handle Flutter method
     init(messenger: FlutterBinaryMessenger, frame: CGRect, viewId: Int64, args: Any?)
     {
@@ -495,6 +503,7 @@ public class FlutterMapNavigationView : NavigationFactory, FlutterPlatformView
             navigationMapView.removeAnnotation(element as! MLNAnnotation)
         }
         listMarker.removeAll()
+        markerImageData.removeAll()
         result(true)
     }
     
@@ -505,6 +514,7 @@ public class FlutterMapNavigationView : NavigationFactory, FlutterPlatformView
             if(listMarker[(element )] != nil){
                 navigationMapView.removeAnnotation(listMarker[(element )] as! MLNAnnotation )
                 listMarker.removeValue(forKey:  (element ) )
+                markerImageData.removeValue(forKey: (element))
             }
         }
         result(true)
@@ -538,29 +548,28 @@ public class FlutterMapNavigationView : NavigationFactory, FlutterPlatformView
             let el: NSDictionary? = (element as? NSDictionary?) ?? nil
             let myFlutterData = (el?["imageBase64"]) as? String
             let myData = Data(base64Encoded:myFlutterData!)!
-            dataCustomImage = myData
-            markerWidth = el?["width"] as? Int
-            markerHeight = el?["height"] as? Int
+            let width = el?["width"] as? Int
+            let height = el?["height"] as? Int
             let markerImage = UIImage(data: myData)
             var resizedImage : UIImage? = nil
-            if(el?["width"] != nil && el?["height"] != nil){
-                resizedImage = resizeImage(image: markerImage!, targetSize: CGSize(width: el!["width"] as! Int, height: el!["height"] as! Int))
+            if(width != nil && height != nil){
+                resizedImage = resizeImage(image: markerImage!, targetSize: CGSize(width: width!, height: height!))
             }
             else{
                 resizedImage = markerImage
             }
- 
             
-            _ = MLNAnnotationImage(image: resizedImage!, reuseIdentifier: "custom-marker")
             // Create a custom MLNPointAnnotation
             let customMarker = MLNPointAnnotation()
             customMarker.coordinate = CLLocationCoordinate2D(latitude: el!["latitude"]! as! CLLocationDegrees, longitude: el!["longitude"] as! CLLocationDegrees)
             
-            
             customMarker.title = el!["title"] as? String
             customMarker.subtitle = el!["snippet"] as? String
             
+            // Store marker and its image data with current markerId
             listMarker.updateValue(customMarker, forKey: markerId)
+            markerImageData.updateValue((data: myData, width: width, height: height), forKey: markerId)
+            
             // Add the annotation to the map
             navigationMapView.addAnnotation(customMarker)
             listMarkerId.append(markerId)
@@ -656,29 +665,36 @@ extension FlutterMapNavigationView : MLNMapViewDelegate {
     }
     
     public func mapView(_ mapView: MLNMapView, imageFor annotation: MLNAnnotation) -> MLNAnnotationImage? {
-        guard let dataCustomImage = dataCustomImage else { return annotation as? MLNAnnotationImage}
-        let img = UIImage(data: dataCustomImage)
-        var image : UIImage? = nil
-        if(markerWidth != nil && markerHeight != nil){
-            image = resizeImage(image: img!, targetSize: CGSize(width: markerWidth!, height: markerHeight!))
+        // Find the markerId for this annotation
+        var foundMarkerId: Int? = nil
+        for (id, marker) in listMarker {
+            if let markerAnnotation = marker as? MLNAnnotation,
+               markerAnnotation.coordinate.latitude == annotation.coordinate.latitude,
+               markerAnnotation.coordinate.longitude == annotation.coordinate.longitude {
+                foundMarkerId = id
+                break
+            }
         }
-        else{
+        
+        // Get image data for this specific marker
+        guard let markerId = foundMarkerId,
+              let imageInfo = markerImageData[markerId] else {
+            return nil
+        }
+        
+        guard let img = UIImage(data: imageInfo.data) else { return nil }
+        
+        var image: UIImage? = nil
+        if let width = imageInfo.width, let height = imageInfo.height {
+            image = resizeImage(image: img, targetSize: CGSize(width: width, height: height))
+        } else {
             image = img
         }
         
-        guard let image = image else { return annotation as? MLNAnnotationImage}
-        if #available(iOS 13.0, *) {
-            image.withTintColor(UIColor.red)
-        } else {
-            // Fallback on earlier versions
-        }
-        let annotationImage:MLNAnnotationImage?
-        if #available(iOS 13.0, *) {
-            annotationImage = MLNAnnotationImage(image: image , reuseIdentifier: "customAnnotation\(markerId)")
-        } else {
-            // Fallback on earlier versions
-            annotationImage = MLNAnnotationImage(image: image, reuseIdentifier: "customAnnotation\(markerId)")
-        }
+        guard let finalImage = image else { return nil }
+        
+        // Use unique reuseIdentifier per marker to prevent image caching issues
+        let annotationImage = MLNAnnotationImage(image: finalImage, reuseIdentifier: "customAnnotation\(markerId)")
         return annotationImage
     }
     

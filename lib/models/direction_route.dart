@@ -69,8 +69,8 @@ class DirectionRoute {
       for (var step in leg.steps!) {
         if (step.maneuver?.location != null &&
             step.maneuver!.location!.length == 2) {
-          coordinates.add(LatLng(step.maneuver!.location!.first.toDouble(),
-              step.maneuver!.location!.last.toDouble()));
+          coordinates.add(LatLng(step.maneuver!.location!.last.toDouble(),
+              step.maneuver!.location!.first.toDouble()));
         }
       }
     }
