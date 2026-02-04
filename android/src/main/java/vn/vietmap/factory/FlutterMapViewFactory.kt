@@ -11,6 +11,8 @@ import android.graphics.RectF
 import android.graphics.drawable.BitmapDrawable
 import android.location.Location
 import android.os.Build
+import android.util.Log
+import android.speech.tts.TextToSpeech
 import android.view.View
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
@@ -37,6 +39,7 @@ import retrofit2.Callback
 import retrofit2.Response
 import timber.log.Timber
 import vn.vietmap.android.gestures.MoveGestureDetector
+import vn.vietmap.models.Convert
 import vn.vietmap.models.CurrentCenterPoint
 import vn.vietmap.models.VietMapEvents
 import vn.vietmap.models.VietMapLocation
@@ -56,6 +59,7 @@ import vn.vietmap.services.android.navigation.ui.v5.voice.SpeechPlayer
 import vn.vietmap.services.android.navigation.ui.v5.voice.SpeechPlayerProvider
 import vn.vietmap.services.android.navigation.v5.location.engine.LocationEngineProvider
 import vn.vietmap.services.android.navigation.v5.location.replay.ReplayRouteLocationEngine
+import vn.vietmap.services.android.navigation.v5.milestone.BannerInstructionMilestone
 import vn.vietmap.services.android.navigation.v5.milestone.Milestone
 import vn.vietmap.services.android.navigation.v5.milestone.MilestoneEventListener
 import vn.vietmap.services.android.navigation.v5.milestone.VoiceInstructionMilestone
@@ -140,6 +144,8 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
     private val snapEngine = SnapToRoute()
     private var apikey: String? = null
     private var speechPlayer: SpeechPlayer? = null
+    private var textToSpeech: TextToSpeech? = null
+    private var isTtsReady = false
     private var routeProgress: RouteProgress? = null
     private var fusedLocationClient: FusedLocationProviderClient? = null
     private var bitmapDrawable: BitmapDrawable? = null
@@ -148,6 +154,9 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
     private var mapReadyResult: MethodChannel.Result? = null
     private val listMarkers: ArrayList<Marker> = ArrayList()
     private var lifecycleProvider: LifecycleProvider? = null
+    private val tag: String = "VietMapNavFlow"
+    private var lastAnnouncedStepDistanceThreshold: Double = Double.MAX_VALUE
+    private val END_STEP_THRESHOLD = 10.0
 
     constructor(
         cxt: Context,
@@ -174,7 +183,8 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
         eventChannel = EventChannel(messenger, "navigation_plugin/${viewId}/events")
         eventChannel.setStreamHandler(this)
 
-        fusedLocationClient = this.activity?.let { LocationServices.getFusedLocationProviderClient(it) }
+        fusedLocationClient =
+            this.activity?.let { LocationServices.getFusedLocationProviderClient(it) }
         options =
             VietMapGLOptions.createFromAttributes(context).compassEnabled(false).logoEnabled(true)
 
@@ -209,23 +219,161 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
         var originPoint: Point? = null
         var destinationPoint: Point? = null
         var isRunning: Boolean = false
+        var isMute: Boolean = false
 
         var padding: IntArray = intArrayOf(150, 500, 150, 500)
 
     }
 
+    /**
+     * Build the voice announcement text from milestone and route progress.
+     * Returns null if no valid announcement can be built.
+     */
+    private fun buildVoiceAnnouncement(
+        milestone: Milestone?,
+        routeProgress: RouteProgress
+    ): String? {
+        val bannerInstructions =
+            routeProgress.currentLegProgress()?.currentStep()?.bannerInstructions()
 
-    private fun playVoiceAnnouncement(milestone: Milestone?) {
-        if (milestone is VoiceInstructionMilestone) {
-            var announcement = SpeechAnnouncement.builder()
-                .voiceInstructionMilestone(milestone as VoiceInstructionMilestone?).build()
-            speechPlayer!!.play(announcement)
+        // Guard against null or empty list
+        if (bannerInstructions.isNullOrEmpty()) {
+            Log.w(tag, "buildVoiceAnnouncement: No banner instructions available")
+            return null
+        }
+
+        val primaryInstruction = bannerInstructions[0].primary()
+        val distanceStepRemaining: Double? =
+            routeProgress.currentLegProgress()?.currentStepProgress()?.distanceRemaining()
+
+        // Build the direction guide text
+        val announcementBuilder = StringBuilder()
+        announcementBuilder.append(
+            Convert.getGuideFromInstruction(
+                primaryInstruction.type(),
+                primaryInstruction.modifier(),
+                if (distanceStepRemaining != null && distanceStepRemaining > END_STEP_THRESHOLD)
+                    routeProgress.stepDistanceRemaining()
+                else
+                    null
+            )
+        )
+
+        // Append street name only once, based on milestone type
+        if (!announcementBuilder.startsWith("arrive")) {
+            val streetName: String? = when (milestone) {
+                is VoiceInstructionMilestone -> {
+                    val announcement = milestone.announcement
+                    if (announcement.isNullOrEmpty()) {
+                        primaryInstruction.text()
+                    } else {
+                        announcement
+                    }
+                }
+
+                is BannerInstructionMilestone -> {
+                    milestone.bannerInstructions?.primary()?.text()
+                }
+
+                else -> {
+                    // When milestone is null (from handleProgressChange), use primary text
+                    primaryInstruction.text()
+                }
+            }
+            if (!streetName.isNullOrBlank()) {
+                announcementBuilder.append(streetName)
+            }
+        }
+
+        val result = announcementBuilder.toString()
+        Log.d(tag, "Final Announcement Text: $result")
+
+        return result.takeIf { it.isNotBlank() }
+    }
+
+    /**
+     * Play voice announcement using TextToSpeech.
+     * Handles mute state and TTS readiness.
+     */
+    private fun playVoiceAnnouncement(milestone: Milestone?, routeProgress: RouteProgress) {
+        if (isMute) {
+            Log.d(tag, "playVoiceAnnouncement: Muted, skipping")
+            return
+        }
+
+        val announcementText = buildVoiceAnnouncement(milestone, routeProgress)
+        if (announcementText.isNullOrBlank()) {
+            Log.w(tag, "playVoiceAnnouncement: No announcement text to speak")
+            return
+        }
+
+        Log.d(tag, "playVoiceAnnouncement: Speaking: $announcementText")
+
+        if (isTtsReady && textToSpeech != null) {
+            try {
+                textToSpeech?.speak(
+                    announcementText,
+                    TextToSpeech.QUEUE_ADD,
+                    null,
+                    "nav_announcement_${System.currentTimeMillis()}"
+                )
+            } catch (e: Exception) {
+                Log.e(tag, "playVoiceAnnouncement: Error speaking: ${e.message}", e)
+            }
+        } else {
+            Log.w(
+                tag,
+                "playVoiceAnnouncement: TextToSpeech not ready, isTtsReady: $isTtsReady, textToSpeech: $textToSpeech"
+            )
         }
     }
 
+    /**
+     * Initialize TextToSpeech and SpeechPlayer.
+     * Handles language fallback and initialization errors.
+     */
     private fun configSpeechPlayer() {
-        var speechPlayerProvider = SpeechPlayerProvider(context, "vi", true)
-        this.speechPlayer = NavigationSpeechPlayer(speechPlayerProvider)
+        Log.d(tag, "configSpeechPlayer called")
+        try {
+            textToSpeech = TextToSpeech(context) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    val vietnameseLocale = Locale("vi", "VN")
+                    val result = textToSpeech?.setLanguage(vietnameseLocale)
+
+                    when (result) {
+                        TextToSpeech.LANG_MISSING_DATA, TextToSpeech.LANG_NOT_SUPPORTED -> {
+                            Log.w(
+                                tag,
+                                "configSpeechPlayer: Vietnamese not fully supported, trying fallback"
+                            )
+                            // Try just Vietnamese without country code
+                            val fallbackResult = textToSpeech?.setLanguage(Locale("vi"))
+                            if (fallbackResult == TextToSpeech.LANG_MISSING_DATA ||
+                                fallbackResult == TextToSpeech.LANG_NOT_SUPPORTED
+                            ) {
+                                Log.e(tag, "configSpeechPlayer: Vietnamese language not available")
+                            }
+                        }
+                    }
+                    isTtsReady = true
+                    Log.d(tag, "configSpeechPlayer: TextToSpeech ready")
+                } else {
+                    Log.e(
+                        tag,
+                        "configSpeechPlayer: TextToSpeech initialization failed with status: $status"
+                    )
+                    isTtsReady = false
+                }
+            }
+
+            // Initialize speech player for navigation SDK
+            val speechPlayerProvider = SpeechPlayerProvider(context, "vi", true)
+            this.speechPlayer = NavigationSpeechPlayer(speechPlayerProvider)
+            Log.d(tag, "configSpeechPlayer: SpeechPlayer initialized")
+        } catch (e: Exception) {
+            Log.e(tag, "configSpeechPlayer: Error creating speech player: ${e.message}", e)
+            isTtsReady = false
+        }
     }
 
     override fun getView(): View {
@@ -297,12 +445,20 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
             }
 
             "mute" -> {
-                voiceInstructionsEnabled =
-                    methodCall.argument<Boolean>("isMute") ?: !voiceInstructionsEnabled
-                speechPlayer?.let {
-                    speechPlayer!!.isMuted = methodCall.argument<Boolean>("isMute") ?: false
-                    result.success(speechPlayer!!.isMuted)
+                val muteState = methodCall.argument<Boolean>("isMute") ?: false
+                isMute = muteState
+                Log.d(tag, "mute action: isMute=$muteState")
+
+                if (isMute) {
+                    textToSpeech?.stop()
                 }
+
+                speechPlayer?.let {
+                    it.isMuted = muteState
+                }
+
+                // Always return result
+                result.success(isMute)
             }
 
             "queryRenderedFeatures" -> {
@@ -344,16 +500,24 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
                 reply["features"] = featuresJson
                 result.success(reply)
             }
+
             "animateCamera" -> {
                 val location = LatLng(
-                    methodCall.argument("latitude")!! ,
+                    methodCall.argument("latitude")!!,
                     methodCall.argument("longitude")!!
                 )
 
                 PluginUtilities.sendEvent(VietMapEvents.ON_MAP_MOVE)
                 isOverviewing = true
-                 animateCamera(location, methodCall.argument("bearing") as? Float?, methodCall.argument("duration")?:1000,methodCall.argument("zoom") as? Double?,methodCall.argument("tilt") as? Double?)
+                animateCamera(
+                    location,
+                    methodCall.argument("bearing") as? Float?,
+                    methodCall.argument("duration") ?: 1000,
+                    methodCall.argument("zoom") as? Double?,
+                    methodCall.argument("tilt") as? Double?
+                )
             }
+
             "moveCamera" -> {
                 val location = LatLng(
                     methodCall.argument("latitude")!!,
@@ -362,8 +526,14 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
 
                 PluginUtilities.sendEvent(VietMapEvents.ON_MAP_MOVE)
                 isOverviewing = true
-                moveCameraWithoutAnimation(location, methodCall.argument("bearing") as? Float?, methodCall.argument("zoom") as? Double?, methodCall.argument("tilt") as? Double?)
-            } 
+                moveCameraWithoutAnimation(
+                    location,
+                    methodCall.argument("bearing") as? Float?,
+                    methodCall.argument("zoom") as? Double?,
+                    methodCall.argument("tilt") as? Double?
+                )
+            }
+
             "onDispose" -> {
                 try {
                     isDisposed = true
@@ -685,15 +855,14 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
         if (voiceEnabled != null) {
             voiceInstructionsEnabled = voiceEnabled
             speechPlayer?.let {
-
-                speechPlayer!!.isMuted = voiceEnabled
+                speechPlayer!!.isMuted = !voiceEnabled
             }
         }
 
         val bannerEnabled = arguments["bannerInstructionsEnabled"] as? Boolean
         if (bannerEnabled != null) bannerInstructionsEnabled = bannerEnabled
 
-        var longPress = arguments["longPressDestinationEnabled"] as? Boolean
+        val longPress = arguments["longPressDestinationEnabled"] as? Boolean
         if (longPress != null) longPressDestinationEnabled = longPress
     }
 
@@ -760,18 +929,18 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
     private fun initMapRoute() {
         if (vietmapGL != null) {
             val routeStyleRes = ThemeSwitcher.retrieveNavigationViewStyle(
-                        mapView!!.context,
+                mapView!!.context,
                 vn.vietmap.services.android.navigation.R.attr.navigationViewRouteStyle
-                    )
+            )
             navigationMapRoute =
-                        NavigationMapRoute(
-                            navigation,
-                            mapView!!,
-                            vietmapGL!!,
-                            routeStyleRes,
+                NavigationMapRoute(
+                    navigation,
+                    mapView!!,
+                    vietmapGL!!,
+                    routeStyleRes,
 //                            "vmadmin_province"
-                            "boundary_province"
-                        )
+                    "boundary_province"
+                )
         }
 
         navigationMapRoute?.setOnRouteSelectionChangeListener {
@@ -838,7 +1007,14 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
             CameraUpdateFactory.newCameraPosition(cameraPosition.build()), duration
         )
     }
-    private  fun animateCamera(location: LatLng, bearing: Float?, duration: Int = 1000, zoom: Double? ,tilt: Double?) {
+
+    private fun animateCamera(
+        location: LatLng,
+        bearing: Float?,
+        duration: Int = 1000,
+        zoom: Double?,
+        tilt: Double?
+    ) {
         // println("Camera is moving")
         val cameraPosition = CameraPosition.Builder().target(location)
         zoom?.let {
@@ -855,7 +1031,13 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
             CameraUpdateFactory.newCameraPosition(cameraPosition.build()), duration
         )
     }
-    private fun moveCameraWithoutAnimation(location: LatLng, bearing: Float?, zoom: Double? ,tilt: Double?) {
+
+    private fun moveCameraWithoutAnimation(
+        location: LatLng,
+        bearing: Float?,
+        zoom: Double?,
+        tilt: Double?
+    ) {
         // println("Camera is moving")
 
         val cameraPosition = CameraPosition.Builder().target(location)
@@ -1249,9 +1431,10 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
     override fun onMilestoneEvent(
         routeProgress: RouteProgress, instruction: String, milestone: Milestone,
     ) {
-
-        if (voiceInstructionsEnabled) {
-            playVoiceAnnouncement(milestone)
+        // Only play voice for VoiceInstructionMilestone to prevent duplicate announcements
+        // Both VoiceInstructionMilestone and BannerInstructionMilestone trigger this callback
+        if (voiceInstructionsEnabled && milestone is VoiceInstructionMilestone) {
+            playVoiceAnnouncement(milestone, routeProgress)
         }
         if (routeUtils.isArrivalEvent(routeProgress, milestone) && isNavigationInProgress) {
             vietmapGL?.locationComponent?.locationEngine = locationEngine
@@ -1450,6 +1633,10 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
         if (voiceInstructionsEnabled) {
             try {
                 speechPlayer?.onDestroy()
+                textToSpeech?.stop()
+                textToSpeech?.shutdown()
+                textToSpeech = null
+                isTtsReady = false
             } catch (e: Exception) {
                 e.printStackTrace()
             }
@@ -1560,24 +1747,43 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
         vietmapGL!!.style!!.addImage(markerGroupId, iconBitmap)
     }
 
+    /**
+     * Handle progress change for camera updates and "turn now" announcements.
+     * Uses lastAnnouncedStepDistanceThreshold to prevent duplicate announcements.
+     */
     private fun handleProgressChange(routeProgress: RouteProgress, location: Location) {
         // println("handleProgressChange")
         if (location.speed < 1) return
         // println("start handleProgressChange")
 
         val distanceRemainingToNextTurn =
-            routeProgress.currentLegProgress()?.currentStepProgress()?.distanceRemaining()
-        if (distanceRemainingToNextTurn != null && distanceRemainingToNextTurn < 30) {
+            routeProgress.currentLegProgress()?.currentStepProgress()?.distanceRemaining() ?: return
+
+        if (distanceRemainingToNextTurn < 30) {
+            Log.d(tag, "handleProgressChange: Next turn in $distanceRemainingToNextTurn meters")
+
+            // Announce "turn now" only once when crossing the 5m threshold
+            if (distanceRemainingToNextTurn < END_STEP_THRESHOLD && lastAnnouncedStepDistanceThreshold >= END_STEP_THRESHOLD) {
+                if (textToSpeech != null && isTtsReady) {
+                    Log.d(tag, "handleProgressChange: Triggering 'turn now' announcement")
+                    playVoiceAnnouncement(null, routeProgress)
+                }
+                lastAnnouncedStepDistanceThreshold = distanceRemainingToNextTurn
+            }
+
             isNextTurnHandling = true
             val resetPosition: CameraPosition =
                 CameraPosition.Builder().tilt(0.0).zoom(17.0).build()
             val cameraUpdate = CameraUpdateFactory.newCameraPosition(resetPosition)
-            vietmapGL?.animateCamera(
-                cameraUpdate, 1000
-            )
+            vietmapGL?.animateCamera(cameraUpdate, 1000)
         } else {
-            if (routeProgress.currentLegProgress().currentStepProgress()
-                    .distanceTraveled() > 30 && !isOverviewing
+            if (lastAnnouncedStepDistanceThreshold < Double.MAX_VALUE) {
+                Log.d(tag, "handleProgressChange: Resetting announcement threshold")
+                lastAnnouncedStepDistanceThreshold = Double.MAX_VALUE
+            }
+
+            if ((routeProgress.currentLegProgress()?.currentStepProgress()
+                    ?.distanceTraveled() ?: 0.0) > 30 && !isOverviewing
             ) {
                 isNextTurnHandling = false
                 recenter()
@@ -1604,6 +1810,7 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
 
         return inSampleSize
     }
+
     private fun addMarker(call: MethodCall, result: MethodChannel.Result) {
         val data = call.arguments as Map<String, Any>
         val listMarkerId = ArrayList<Long>()
@@ -1614,14 +1821,23 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
                 val d = it.value as Map<String, Any>
                 val position = LatLng(d["latitude"] as Double, d["longitude"] as Double)
                 val byteArray: ByteArray? = d["imageBytes"] as ByteArray?
-                val width :Int? = d["width"] as? Int?
-                val height :Int? = d["height"] as? Int?
-                var iconBitmap: Bitmap?= BitmapFactory.decodeByteArray(byteArray, 0, byteArray!!.size)
-                if(width != null&&height !=null){
-                   iconBitmap =
-                       iconBitmap?.let { it1 -> Bitmap.createScaledBitmap(it1, width, height, false) }
+                val width: Int? = d["width"] as? Int?
+                val height: Int? = d["height"] as? Int?
+                var iconBitmap: Bitmap? =
+                    BitmapFactory.decodeByteArray(byteArray, 0, byteArray!!.size)
+                if (width != null && height != null) {
+                    iconBitmap =
+                        iconBitmap?.let { it1 ->
+                            Bitmap.createScaledBitmap(
+                                it1,
+                                width,
+                                height,
+                                false
+                            )
+                        }
                 }
-                val icon = iconBitmap?.let { it1 -> IconFactory.getInstance(context).fromBitmap(it1) }
+                val icon =
+                    iconBitmap?.let { it1 -> IconFactory.getInstance(context).fromBitmap(it1) }
 
                 val markerOption = MarkerOptions().icon(icon).title((d["title"] ?: "") as String)
                     .snippet((d["snippet"] ?: "") as String).position(position)
