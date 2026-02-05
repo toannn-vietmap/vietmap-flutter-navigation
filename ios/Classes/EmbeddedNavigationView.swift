@@ -1,15 +1,10 @@
-//
-//  FlutterMapboxNavigationPlugin.swift
-//  demo_plugin
-//
-//  Created by NhatPV on 16/06/2023.
-//
 import Flutter
 import UIKit
 import VietMap
 import VietMapDirections
 import VietMapCoreNavigation
 import VietMapNavigation
+import AVFoundation
 
 
 private typealias RouteRequestSuccess = (([Route]) -> Void)
@@ -63,6 +58,16 @@ public class FlutterMapNavigationView : NavigationFactory, FlutterPlatformView
     var markerHeight: Int?
     var listMarker = [Int : Any]()
     var markerImageData = [Int : (data: Data, width: Int?, height: Int?)]()
+    
+    // MARK: - Voice Navigation Properties
+    private let speechSynthesizer = AVSpeechSynthesizer()
+    private var isMuted: Bool = false
+    private var currentStepIndex: Int = -1
+    private var lastAnnouncedDistanceThreshold: Double = Double.greatestFiniteMagnitude
+    private var hasAnnouncedStepEntry: Bool = false
+    
+    /// Threshold for "turn now" announcement (meters)
+    private let endStepThreshold: Double = 30.0
     // MARK: - Handle Flutter method
     init(messenger: FlutterBinaryMessenger, frame: CGRect, viewId: Int64, args: Any?)
     {
@@ -457,6 +462,12 @@ public class FlutterMapNavigationView : NavigationFactory, FlutterPlatformView
             suspendNotifications()
             sendEvent(eventType: MapEventType.navigationCancelled)
             
+            // Stop voice and reset state
+            speechSynthesizer.stopSpeaking(at: .immediate)
+            currentStepIndex = -1
+            hasAnnouncedStepEntry = false
+            lastAnnouncedDistanceThreshold = Double.greatestFiniteMagnitude
+            
             UIApplication.shared.isIdleTimerDisabled = false
             if(result != nil)
             {
@@ -471,6 +482,12 @@ public class FlutterMapNavigationView : NavigationFactory, FlutterPlatformView
             result(false)
             return
         }
+        
+        // Initialize voice navigation state
+        currentStepIndex = -1
+        lastAnnouncedDistanceThreshold = Double.greatestFiniteMagnitude
+        configureAudioSession()
+        
         routeController = RouteController(along: route, locationManager: self.getNavigationLocationManager(simulated: _simulateRoute))
         routeController?.delegate = self
         routeController?.reroutesProactively = true
@@ -608,6 +625,9 @@ public class FlutterMapNavigationView : NavigationFactory, FlutterPlatformView
         sendEvent(eventType: MapEventType.navigationRunning)
         let routeProgressData = encodeRouteProgress(routeProgress: routeProgress,location:location,rawLocation:rawLocation)
         sendEvent(eventType: MapEventType.progressChange, data: routeProgressData)
+        
+        // Handle voice announcements
+        handleVoiceAnnouncement(routeProgress: routeProgress)
     }
     
     // MARK: - reroute
@@ -627,13 +647,144 @@ public class FlutterMapNavigationView : NavigationFactory, FlutterPlatformView
         navigationMapView.recenterMap()
         suspendNotifications()
         UIApplication.shared.isIdleTimerDisabled = false
+        
+        // Stop voice and reset state
+        speechSynthesizer.stopSpeaking(at: .immediate)
+        currentStepIndex = -1
+        hasAnnouncedStepEntry = false
+        lastAnnouncedDistanceThreshold = Double.greatestFiniteMagnitude
+        
         sendEvent(eventType: MapEventType.navigationCancelled)
     }
     
     // MARK: - mute
     func mute(arguments: NSDictionary?, result: @escaping FlutterResult) {
-        guard let muted = arguments?["isMute"] as? Bool else {return}
+        guard let muted = arguments?["isMute"] as? Bool else { return }
+        isMuted = muted
         NavigationSettings.shared.voiceMuted = muted
+        
+        // Stop any ongoing speech if muted
+        if muted {
+            speechSynthesizer.stopSpeaking(at: .immediate)
+        }
+        result(true)
+    }
+    
+    // MARK: - Voice Announcement Handling
+    
+    /// Configure audio session for voice playback
+    private func configureAudioSession() {
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .voicePrompt, options: [.duckOthers, .mixWithOthers])
+            try session.setActive(true)
+        } catch {
+            print("[VietMapVoice] Audio session error: \(error)")
+        }
+    }
+    
+    /// Handle voice announcement based on route progress
+    private func handleVoiceAnnouncement(routeProgress: RouteProgress) {
+        guard !isMuted else { return }
+        
+        let currentStep = routeProgress.currentLegProgress.currentStep
+        let stepIndex = routeProgress.currentLegProgress.stepIndex
+        let distanceRemaining = routeProgress.currentLegProgress.currentStepProgress.distanceRemaining
+        
+        // Detect step change - reset flags
+        if stepIndex != currentStepIndex {
+            currentStepIndex = stepIndex
+            hasAnnouncedStepEntry = false
+            lastAnnouncedDistanceThreshold = Double.greatestFiniteMagnitude
+        }
+        
+        
+        // Announcement 1: Step entry (with distance) - announce once when entering a new step
+        if !hasAnnouncedStepEntry {
+            hasAnnouncedStepEntry = true
+            
+            let announcement = buildAnnouncementText(
+                step: currentStep,
+                distanceRemaining: distanceRemaining,
+                includeDistance: true
+            )
+            
+            if !announcement.isEmpty {
+                speakAnnouncement(announcement)
+            }
+            return
+        }
+        
+        // Announcement 2: Turn now (no distance) - announce once when near maneuver
+        if distanceRemaining <= endStepThreshold && lastAnnouncedDistanceThreshold > endStepThreshold {
+            lastAnnouncedDistanceThreshold = distanceRemaining
+            
+            let announcement = buildAnnouncementText(
+                step: currentStep,
+                distanceRemaining: distanceRemaining,
+                includeDistance: false
+            )
+            
+            if !announcement.isEmpty {
+                speakAnnouncement(announcement)
+            }
+        }
+    }
+    
+    /// Build announcement text from step information
+    private func buildAnnouncementText(step: RouteStep, distanceRemaining: Double, includeDistance: Bool) -> String {
+        // Get maneuver type and direction using KVC since properties might not be directly accessible
+        let primaryInstruction = step.instructionsDisplayedAlongStep?.first?.primaryInstruction
+        let maneuverType = primaryInstruction?.maneuverType
+        let maneuverDirection = primaryInstruction?.maneuverDirection
+        
+        // Determine distance to include in announcement
+        let distance: Double? = includeDistance ? distanceRemaining : nil
+        
+        // Get base instruction text
+        var announcement = VoiceTranslation.getGuideFromInstruction(
+            type: maneuverType?.description,
+            modifier: maneuverDirection?.description,
+            distanceInMeters: distance
+        )
+        
+        // If empty, return empty (no fallback for now)
+        if announcement.isEmpty {
+            print("[VietMapVoice] No translation for type: \(String(describing: maneuverType?.description)), modifier: \(String(describing: maneuverDirection?.description))")
+            return ""
+        }
+        
+        // Append street name (except for "arrive" instructions)
+        let isArrival = maneuverType?.description.lowercased().contains("arrive")
+        if !(isArrival ?? false) {
+            if let streetName = primaryInstruction?.text, !streetName.isEmpty {
+                announcement += streetName
+            }
+        }
+        
+        return announcement
+    }
+    
+    /// Speak the announcement using AVSpeechSynthesizer
+    private func speakAnnouncement(_ text: String) {
+        // Configure audio session before speaking
+        configureAudioSession()
+        
+        // Stop any ongoing speech
+        if speechSynthesizer.isSpeaking {
+            speechSynthesizer.stopSpeaking(at: .immediate)
+        }
+        
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = AVSpeechSynthesisVoice(language: "vi-VN")
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+        utterance.pitchMultiplier = 1.0
+        utterance.preUtteranceDelay = 0.0  // Bỏ delay trước khi nói
+        utterance.postUtteranceDelay = 0.0 // Bỏ delay sau khi nói
+        utterance.rate = 0.55 // Tăng tốc độ nói (default ~0.5, max: 1.0)
+        utterance.volume = 1.0
+        
+        speechSynthesizer.speak(utterance)
     }
 }
 
