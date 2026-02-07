@@ -89,6 +89,7 @@ import vn.vietmap.vietmapsdk.location.modes.RenderMode
 import vn.vietmap.vietmapsdk.maps.*
 import vn.vietmap.vietmapsdk.maps.VietMapGL.OnMoveListener
 import vn.vietmap.vietmapsdk.style.expressions.Expression
+import vn.vietmap.vietmapsdk.style.layers.Layer
 import vn.vietmap.vietmapsdk.style.layers.LineLayer
 import vn.vietmap.vietmapsdk.style.layers.Property.LINE_CAP_ROUND
 import vn.vietmap.vietmapsdk.style.layers.Property.LINE_JOIN_ROUND
@@ -157,6 +158,7 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
     private val tag: String = "VietMapNavFlow"
     private var lastAnnouncedStepDistanceThreshold: Double = Double.MAX_VALUE
     private val END_STEP_THRESHOLD = 10.0
+    private var lastStepIndex = -1
 
     constructor(
         cxt: Context,
@@ -222,8 +224,75 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
         var isMute: Boolean = false
 
         var padding: IntArray = intArrayOf(150, 500, 150, 500)
-
+        const val MANEUVER_SOURCE_ID = "vietmap-maneuver-source"
+        const val MANEUVER_LAYER_ID = "vietmap-maneuver-layer"
     }
+
+    private fun initManeuverLayer(style: Style) {
+        try {
+            if (style.getSource(MANEUVER_SOURCE_ID) == null) {
+                val source = GeoJsonSource(MANEUVER_SOURCE_ID)
+                style.addSource(source)
+                Log.d(tag, "Maneuver source added")
+            }
+            if (style.getLayer(MANEUVER_LAYER_ID) == null) {
+                val layer = SymbolLayer(MANEUVER_LAYER_ID, MANEUVER_SOURCE_ID)
+                layer.setProperties(
+                    textField(Expression.get("instruction")),
+                    textSize(50f),
+                    textColor(Color.BLACK),
+                    textHaloColor(Color.WHITE),
+                    textHaloWidth(10f),
+                    textAnchor(vn.vietmap.vietmapsdk.style.layers.Property.TEXT_ANCHOR_TOP),
+                    iconAllowOverlap(true),
+                    textAllowOverlap(true),
+                    textIgnorePlacement(true)
+                )
+                // Try to add above a specific layer, fallback to just addLayer
+                try {
+                    style.addLayerAbove(layer, "boundary_province")
+                    Log.d(tag, "Maneuver layer added above boundary_province")
+                } catch (e: Exception) {
+                    Log.w(tag, "Could not add layer above boundary_province, adding on top")
+                    style.addLayer(layer)
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(tag, "Error initializing maneuver layer: ${e.message}", e)
+        }
+    }
+
+    private fun removeManeuverLayer() {
+        vietmapGL?.style?.let { style ->
+            style.removeLayer(MANEUVER_LAYER_ID)
+            style.removeSource(MANEUVER_SOURCE_ID)
+        }
+    }
+
+    private fun updateManeuverLocation(location: Point, text: String) {
+        vietmapGL?.style?.let { style ->
+            val source = style.getSource(MANEUVER_SOURCE_ID) as? GeoJsonSource
+            if (source == null) {
+                Log.e(tag, "Maneuver source is NULL! Cannot update location.")
+                return@let
+            }
+            
+            // Update the feature location
+            val feature = Feature.fromGeometry(location)
+            feature.addStringProperty("instruction", text)
+            source.setGeoJson(feature)
+            
+            // Also update the layer's textField directly
+            val layer = style.getLayer(MANEUVER_LAYER_ID) as? SymbolLayer
+            if (layer != null) {
+                layer.setProperties(textField(text))
+                Log.d(tag, "Updated maneuver text: $text at ${location.latitude()}, ${location.longitude()}")
+            } else {
+                Log.e(tag, "Maneuver layer is NULL!")
+            }
+        } ?: Log.e(tag, "Style is null, cannot update maneuver")
+    }
+
 
     /**
      * Build the voice announcement text from milestone and route progress.
@@ -238,7 +307,7 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
 
         // Guard against null or empty list
         if (bannerInstructions.isNullOrEmpty()) {
-            Log.w(tag, "buildVoiceAnnouncement: No banner instructions available")
+            Log.w(tag, "No banner instructions available")
             return null
         }
 
@@ -286,7 +355,6 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
         }
 
         val result = announcementBuilder.toString()
-        Log.d(tag, "Final Announcement Text: $result")
 
         return result.takeIf { it.isNotBlank() }
     }
@@ -297,17 +365,15 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
      */
     private fun playVoiceAnnouncement(milestone: Milestone?, routeProgress: RouteProgress) {
         if (isMute) {
-            Log.d(tag, "playVoiceAnnouncement: Muted, skipping")
+            Log.d(tag, "Mic muted, skipping")
             return
         }
 
         val announcementText = buildVoiceAnnouncement(milestone, routeProgress)
         if (announcementText.isNullOrBlank()) {
-            Log.w(tag, "playVoiceAnnouncement: No announcement text to speak")
+            Log.w(tag, "No announcement text to speak")
             return
         }
-
-        Log.d(tag, "playVoiceAnnouncement: Speaking: $announcementText")
 
         if (isTtsReady && textToSpeech != null) {
             try {
@@ -318,12 +384,12 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
                     "nav_announcement_${System.currentTimeMillis()}"
                 )
             } catch (e: Exception) {
-                Log.e(tag, "playVoiceAnnouncement: Error speaking: ${e.message}", e)
+                Log.e(tag, "Error speaking: ${e.message}", e)
             }
         } else {
             Log.w(
                 tag,
-                "playVoiceAnnouncement: TextToSpeech not ready, isTtsReady: $isTtsReady, textToSpeech: $textToSpeech"
+                "TextToSpeech not ready, isTtsReady: $isTtsReady, textToSpeech: $textToSpeech"
             )
         }
     }
@@ -333,7 +399,6 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
      * Handles language fallback and initialization errors.
      */
     private fun configSpeechPlayer() {
-        Log.d(tag, "configSpeechPlayer called")
         try {
             textToSpeech = TextToSpeech(context) { status ->
                 if (status == TextToSpeech.SUCCESS) {
@@ -342,26 +407,16 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
 
                     when (result) {
                         TextToSpeech.LANG_MISSING_DATA, TextToSpeech.LANG_NOT_SUPPORTED -> {
-                            Log.w(
-                                tag,
-                                "configSpeechPlayer: Vietnamese not fully supported, trying fallback"
-                            )
-                            // Try just Vietnamese without country code
                             val fallbackResult = textToSpeech?.setLanguage(Locale("vi"))
                             if (fallbackResult == TextToSpeech.LANG_MISSING_DATA ||
                                 fallbackResult == TextToSpeech.LANG_NOT_SUPPORTED
                             ) {
-                                Log.e(tag, "configSpeechPlayer: Vietnamese language not available")
+                                Log.e(tag, "Vietnamese language not available")
                             }
                         }
                     }
                     isTtsReady = true
-                    Log.d(tag, "configSpeechPlayer: TextToSpeech ready")
                 } else {
-                    Log.e(
-                        tag,
-                        "configSpeechPlayer: TextToSpeech initialization failed with status: $status"
-                    )
                     isTtsReady = false
                 }
             }
@@ -369,9 +424,8 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
             // Initialize speech player for navigation SDK
             val speechPlayerProvider = SpeechPlayerProvider(context, "vi", true)
             this.speechPlayer = NavigationSpeechPlayer(speechPlayerProvider)
-            Log.d(tag, "configSpeechPlayer: SpeechPlayer initialized")
         } catch (e: Exception) {
-            Log.e(tag, "configSpeechPlayer: Error creating speech player: ${e.message}", e)
+            Log.e(tag, "Error creating speech player: ${e.message}", e)
             isTtsReady = false
         }
     }
@@ -447,7 +501,6 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
             "mute" -> {
                 val muteState = methodCall.argument<Boolean>("isMute") ?: false
                 isMute = muteState
-                Log.d(tag, "mute action: isMute=$muteState")
 
                 if (isMute) {
                     textToSpeech?.stop()
@@ -771,6 +824,7 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
             navigation?.removeNavigationEventListener(this)
             navigation?.removeOffRouteListener(this)
             navigation?.removeProgressChangeListener(this)
+            removeManeuverLayer()
         }
 
     }
@@ -900,6 +954,7 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
             style.addLayer(routeLineLayer)
             enableLocationComponent(style)
             initMapRoute()
+            initManeuverLayer(style)
 
             context.addDestinationIconSymbolLayer(style)
         }
@@ -1299,6 +1354,17 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
                                     LatLng(snappedLocation.latitude, snappedLocation.longitude),
                                     snappedLocation.bearing
                                 )
+                            }
+                        }
+                        val currentStepIndex =
+                            routeProgress.currentLegProgress()?.stepIndex() ?: 0
+                        if (currentStepIndex != lastStepIndex) {
+                            lastStepIndex = currentStepIndex
+                            val step = routeProgress.currentLegProgress()?.currentStep()
+                            val maneuver = step?.maneuver()
+                            if (maneuver != null) {
+                                val instruction = maneuver.instruction() ?: step.name() ?: ""
+                                updateManeuverLocation(maneuver.location(), instruction)
                             }
                         }
 
@@ -1760,12 +1826,8 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
             routeProgress.currentLegProgress()?.currentStepProgress()?.distanceRemaining() ?: return
 
         if (distanceRemainingToNextTurn < 30) {
-            Log.d(tag, "handleProgressChange: Next turn in $distanceRemainingToNextTurn meters")
-
-            // Announce "turn now" only once when crossing the 5m threshold
             if (distanceRemainingToNextTurn < END_STEP_THRESHOLD && lastAnnouncedStepDistanceThreshold >= END_STEP_THRESHOLD) {
                 if (textToSpeech != null && isTtsReady) {
-                    Log.d(tag, "handleProgressChange: Triggering 'turn now' announcement")
                     playVoiceAnnouncement(null, routeProgress)
                 }
                 lastAnnouncedStepDistanceThreshold = distanceRemainingToNextTurn
@@ -1778,7 +1840,6 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
             vietmapGL?.animateCamera(cameraUpdate, 1000)
         } else {
             if (lastAnnouncedStepDistanceThreshold < Double.MAX_VALUE) {
-                Log.d(tag, "handleProgressChange: Resetting announcement threshold")
                 lastAnnouncedStepDistanceThreshold = Double.MAX_VALUE
             }
 
