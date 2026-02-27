@@ -251,6 +251,9 @@ public class FlutterMapNavigationView : NavigationFactory, FlutterPlatformView
             else if(call.method == "removeAllMarkers"){
                 strongSelf.removeAllMarkers(arguments: arguments, result: result)
             }
+            else if(call.method == "changeNavigationIcon"){
+                strongSelf.changeNavigationIcon(arguments: arguments, result: result)
+            }
             else
             {
                 result("method is not implemented");
@@ -467,6 +470,7 @@ public class FlutterMapNavigationView : NavigationFactory, FlutterPlatformView
             currentStepIndex = -1
             hasAnnouncedStepEntry = false
             lastAnnouncedDistanceThreshold = Double.greatestFiniteMagnitude
+            deactivateAudioSession()
             
             UIApplication.shared.isIdleTimerDisabled = false
             if(result != nil)
@@ -485,6 +489,7 @@ public class FlutterMapNavigationView : NavigationFactory, FlutterPlatformView
         
         // Initialize voice navigation state
         currentStepIndex = -1
+        hasAnnouncedStepEntry = false
         lastAnnouncedDistanceThreshold = Double.greatestFiniteMagnitude
         configureAudioSession()
         
@@ -500,6 +505,13 @@ public class FlutterMapNavigationView : NavigationFactory, FlutterPlatformView
     // MARK: - startNavigationNewRoute
     func startNavigationNewRoute(route: Route) {
         isEmbeddedNavigation = true
+        
+        // Stop any ongoing speech and reset voice state for new route
+        speechSynthesizer.stopSpeaking(at: .immediate)
+        currentStepIndex = -1
+        hasAnnouncedStepEntry = false
+        lastAnnouncedDistanceThreshold = Double.greatestFiniteMagnitude
+        
         routeController?.endNavigation()
         routeController = RouteController(along: route, locationManager: self.getNavigationLocationManager(simulated: _simulateRoute))
         routeController?.delegate = self
@@ -594,6 +606,33 @@ public class FlutterMapNavigationView : NavigationFactory, FlutterPlatformView
         }
         result(listMarkerId)
     }
+    
+    // MARK: - Change Navigation Icon
+    func changeNavigationIcon(arguments: NSDictionary?, result: @escaping FlutterResult) {
+        guard let mapView = navigationMapView else {
+            result(FlutterError(code: "MAP_NOT_READY", message: "NavigationMapView is not initialized yet", details: nil))
+            return
+        }
+        
+        guard let imageBase64 = arguments?["imageBase64"] as? String,
+              !imageBase64.isEmpty,
+              let imageData = Data(base64Encoded: imageBase64),
+              let image = UIImage(data: imageData) else {
+            result(FlutterError(code: "INVALID_IMAGE", message: "Cannot decode image from base64", details: nil))
+            return
+        }
+        
+        let width = max(1, min(arguments?["width"] as? Int ?? 60, 200))
+        let height = max(1, min(arguments?["height"] as? Int ?? 60, 200))
+        let size = CGSize(width: width, height: height)
+        
+        let resizedImage = resizeImage(image: image, targetSize: size)
+        let customCourseView = CustomNavigationCourseView(image: resizedImage, size: size)
+        mapView.userCourseView = customCourseView
+        
+        result(true)
+    }
+    
 //    func snapLocationToRoute(){
 //        let options = SnapToRouteOptions(route: routeController!.routeProgress.route, location: currentLocation!, distance: 50)
 //        let snappedCoordinate = navigationMapView.mapView.mapboxMap.coordinate(for: currentLocation!.coordinate)
@@ -606,10 +645,13 @@ public class FlutterMapNavigationView : NavigationFactory, FlutterPlatformView
     }
     // MARK: - onProgressChange
     @objc func progressDidChange(_ notification: NSNotification) { 
-        let routeProgress = notification.userInfo![RouteControllerNotificationUserInfoKey.routeProgressKey] as! RouteProgress
-        let location = notification.userInfo![RouteControllerNotificationUserInfoKey.locationKey] as! CLLocation
+        guard let userInfo = notification.userInfo,
+              let routeProgress = userInfo[RouteControllerNotificationUserInfoKey.routeProgressKey] as? RouteProgress,
+              let location = userInfo[RouteControllerNotificationUserInfoKey.locationKey] as? CLLocation else {
+            return
+        }
         currentLocation = location
-        let rawLocation = notification.userInfo![RouteControllerNotificationUserInfoKey.rawLocationKey] as! CLLocation
+        let rawLocation = userInfo[RouteControllerNotificationUserInfoKey.rawLocationKey] as? CLLocation ?? location
         // Update the user puck
         let camera = MLNMapCamera(lookingAtCenter: location.coordinate, altitude: 250, pitch: 60, heading: location.course) 
         
@@ -632,11 +674,13 @@ public class FlutterMapNavigationView : NavigationFactory, FlutterPlatformView
     
     // MARK: - reroute
     @objc func rerouted(_ notification: NSNotification) {
-        self.navigationMapView.showRoutes([(routeController?.routeProgress.route)!])
+        guard let route = routeController?.routeProgress.route else { return }
+        self.navigationMapView.showRoutes([route])
         self.navigationMapView.tracksUserCourse = true
         self.navigationMapView.recenterMap()
-        if let userInfo = notification.object as? RouteController {
-            sendEvent(eventType: MapEventType.userOffRoute, data: encodeLocation(location: (userInfo.locationManager.location?.coordinate)!))
+        if let userInfo = notification.object as? RouteController,
+           let coordinate = userInfo.locationManager.location?.coordinate {
+            sendEvent(eventType: MapEventType.userOffRoute, data: encodeLocation(location: coordinate))
         }
     }
     
@@ -653,6 +697,7 @@ public class FlutterMapNavigationView : NavigationFactory, FlutterPlatformView
         currentStepIndex = -1
         hasAnnouncedStepEntry = false
         lastAnnouncedDistanceThreshold = Double.greatestFiniteMagnitude
+        deactivateAudioSession()
         
         sendEvent(eventType: MapEventType.navigationCancelled)
     }
@@ -776,7 +821,7 @@ public class FlutterMapNavigationView : NavigationFactory, FlutterPlatformView
         }
         
         let utterance = AVSpeechUtterance(string: text)
-        utterance.voice = AVSpeechSynthesisVoice(language: "vi-VN")
+        utterance.voice = AVSpeechSynthesisVoice(language: _language.isEmpty ? "vi-VN" : _language)
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate
         utterance.pitchMultiplier = 1.0
         utterance.preUtteranceDelay = 0.0  // Bỏ delay trước khi nói
@@ -785,6 +830,15 @@ public class FlutterMapNavigationView : NavigationFactory, FlutterPlatformView
         utterance.volume = 1.0
         
         speechSynthesizer.speak(utterance)
+    }
+    
+    /// Deactivate audio session when navigation ends to allow other apps to resume audio
+    private func deactivateAudioSession() {
+        do {
+            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        } catch {
+            print("[VietMapVoice] Audio session deactivation error: \(error)")
+        }
     }
 }
 
@@ -995,5 +1049,42 @@ extension UIColor {
         let b = CGFloat(rgb & 0x0000FF) / 255.0
 
         self.init(red: r, green: g, blue: b, alpha: 1.0)
+    }
+}
+
+// MARK: - Custom Navigation Course View
+public class CustomNavigationCourseView: UIView, UserCourseView {
+    private let imageView: UIImageView
+    
+    public init(image: UIImage, size: CGSize) {
+        self.imageView = UIImageView(image: image)
+        super.init(frame: CGRect(origin: .zero, size: size))
+        
+        imageView.contentMode = .scaleAspectFit
+        imageView.frame = bounds
+        imageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        backgroundColor = .clear
+        addSubview(imageView)
+    }
+    
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+    
+    public func update(location: CLLocation, pitch: CGFloat, direction: CLLocationDegrees, animated: Bool, tracksUserCourse: Bool) {
+        let duration: TimeInterval = animated ? 1 : 0
+        
+        // Guard against invalid course (-1 means no course data)
+        let courseValue = location.course >= 0 ? location.course : direction
+        
+        UIView.animate(withDuration: duration, delay: 0, options: [.beginFromCurrentState, .curveLinear], animations: {
+            let angle = tracksUserCourse ? 0 : CLLocationDegrees(direction - courseValue)
+            self.imageView.layer.setAffineTransform(CGAffineTransform.identity.rotated(by: -CGFloat(angle.toRadians())))
+            
+            var transform = CATransform3DRotate(CATransform3DIdentity, CGFloat(CLLocationDegrees(pitch).toRadians()), 1.0, 0, 0)
+            transform = CATransform3DScale(transform, tracksUserCourse ? 1 : 0.5, tracksUserCourse ? 1 : 0.5, 1)
+            transform.m34 = -1.0 / 1000
+            self.layer.sublayerTransform = transform
+        }, completion: nil)
     }
 }
