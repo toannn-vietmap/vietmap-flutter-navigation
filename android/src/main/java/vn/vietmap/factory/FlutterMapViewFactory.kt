@@ -3,6 +3,7 @@ package vn.vietmap.factory
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -11,9 +12,10 @@ import android.graphics.RectF
 import android.graphics.drawable.BitmapDrawable
 import android.location.Location
 import android.os.Build
-import android.util.Log
 import android.speech.tts.TextToSpeech
+import android.util.Log
 import android.view.View
+import androidx.core.app.ActivityCompat
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import com.google.android.gms.location.FusedLocationProviderClient
@@ -156,7 +158,8 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
     private var lifecycleProvider: LifecycleProvider? = null
     private val tag: String = "VietMapNavFlow"
     private var lastAnnouncedStepDistanceThreshold: Double = Double.MAX_VALUE
-    private val END_STEP_THRESHOLD = 10.0
+    private val END_STEP_THRESHOLD = 30.0
+    private val GPS_USER_LOCATION_ICON = "gps_user_location_icon"
 
     constructor(
         cxt: Context,
@@ -225,6 +228,97 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
 
     }
 
+    @SuppressLint("MissingPermission")
+    private fun changeLocationIcon(call: MethodCall, result: MethodChannel.Result) {
+        if (isDisposed) {
+            Log.w(tag, "View disposed, skipping")
+            result.success(false)
+            return
+        }
+
+        if (!mapReady || vietmapGL == null || mapView == null) {
+            Log.w(tag, "Map not ready yet, skipping")
+            result.success(false)
+            return
+        }
+
+        val arguments = call.arguments as? Map<*, *>
+        if (arguments == null) {
+            result.success(false)
+            return
+        }
+
+        val byteArray = arguments["imageBytes"] as? ByteArray
+        if (byteArray == null || byteArray.isEmpty()) {
+            Log.w(tag, "ImageBytes is null or empty")
+            result.success(false)
+            return
+        }
+
+        val width  = (arguments["width"]  as? Number)?.toInt()?.takeIf { it > 0 } ?: 60
+        val height = (arguments["height"] as? Number)?.toInt()?.takeIf { it > 0 } ?: 60
+
+        val style = vietmapGL!!.style
+        if (style == null) {
+            Log.w(tag, "Map style not loaded yet, skipping")
+            result.success(false)
+            return
+        }
+
+        try {
+            val rawBitmap = BitmapFactory.decodeByteArray(byteArray, 0, byteArray.size)
+            if (rawBitmap == null) {
+                Log.e(tag, "Failed to decode imageBytes into Bitmap")
+                result.success(false)
+                return
+            }
+
+            val scaledBitmap = Bitmap.createScaledBitmap(rawBitmap, width, height, true)
+
+            if (style.getImage(GPS_USER_LOCATION_ICON) != null) {
+                style.removeImage(GPS_USER_LOCATION_ICON)
+            }
+            style.addImage(GPS_USER_LOCATION_ICON, scaledBitmap)
+
+            val locationComponent = vietmapGL!!.locationComponent
+
+            val newOptions = LocationComponentOptions.builder(context)
+                .gpsName(GPS_USER_LOCATION_ICON)
+                .pulseEnabled(true)
+                .build()
+
+            if (locationComponent.isLocationComponentActivated) {
+                // Component đã active → chỉ cần applyStyle để cập nhật icon
+                locationComponent.applyStyle(newOptions)
+            } else {
+                // Component chưa active (edge case: gọi trước startNavigation)
+                locationComponent.activateLocationComponent(
+                    LocationComponentActivationOptions.builder(context, style)
+                        .locationComponentOptions(newOptions)
+                        .locationEngine(locationEngine)
+                        .build()
+                )
+                // Khôi phục trạng thái navigation nếu đang chạy
+                if (isNavigationInProgress) {
+                    locationComponent.renderMode  = RenderMode.GPS
+                    locationComponent.cameraMode  = CameraMode.TRACKING_GPS_NORTH
+                    locationComponent.locationEngine = locationEngine
+                }
+                locationComponent.isLocationComponentEnabled = true
+            }
+
+            Log.d(tag, "Icon updated successfully (${width}x${height})")
+            result.success(true)
+
+        } catch (oom: OutOfMemoryError) {
+            Log.e(tag, "OutOfMemoryError decoding bitmap", oom)
+            result.success(false)
+        } catch (e: Exception) {
+            Log.e(tag, "Unexpected error — ${e.message}", e)
+            result.success(false)
+        }
+    }
+
     /**
      * Build the voice announcement text from milestone and route progress.
      * Returns null if no valid announcement can be built.
@@ -238,7 +332,6 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
 
         // Guard against null or empty list
         if (bannerInstructions.isNullOrEmpty()) {
-            Log.w(tag, "buildVoiceAnnouncement: No banner instructions available")
             return null
         }
 
@@ -260,7 +353,7 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
         )
 
         // Append street name only once, based on milestone type
-        if (!announcementBuilder.startsWith("arrive")) {
+        if (primaryInstruction.type() != "arrive") {
             val streetName: String? = when (milestone) {
                 is VoiceInstructionMilestone -> {
                     val announcement = milestone.announcement
@@ -296,24 +389,27 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
      * Handles mute state and TTS readiness.
      */
     private fun playVoiceAnnouncement(milestone: Milestone?, routeProgress: RouteProgress) {
-        if (isMute) {
-            Log.d(tag, "playVoiceAnnouncement: Muted, skipping")
+        if (isDisposed) {
+            Log.d(tag, "Disposed, skipping")
+            return
+        }
+
+        if (isMute || !voiceInstructionsEnabled) {
+            Log.d(tag, "Muted or voice disabled, skipping")
             return
         }
 
         val announcementText = buildVoiceAnnouncement(milestone, routeProgress)
         if (announcementText.isNullOrBlank()) {
-            Log.w(tag, "playVoiceAnnouncement: No announcement text to speak")
+            Log.w(tag, "No announcement text to speak")
             return
         }
-
-        Log.d(tag, "playVoiceAnnouncement: Speaking: $announcementText")
 
         if (isTtsReady && textToSpeech != null) {
             try {
                 textToSpeech?.speak(
                     announcementText,
-                    TextToSpeech.QUEUE_ADD,
+                    TextToSpeech.QUEUE_FLUSH,
                     null,
                     "nav_announcement_${System.currentTimeMillis()}"
                 )
@@ -323,9 +419,45 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
         } else {
             Log.w(
                 tag,
-                "playVoiceAnnouncement: TextToSpeech not ready, isTtsReady: $isTtsReady, textToSpeech: $textToSpeech"
+                "TextToSpeech not ready"
             )
         }
+    }
+
+    /**
+     * Resolve the best available TTS locale for the given [tts] instance.
+     *
+     * Priority:
+     *  1. [preferred]    – the locale we actually want (e.g. vi-VN)
+     *  2. [Locale.ENGLISH] – universal fallback
+     *  3. First locale from tts.availableLanguages – last resort
+     *
+     * Returns the resolved [Locale] if one was successfully set, or null if none is available.
+     */
+    private fun resolveAvailableTtsLocale(tts: TextToSpeech, preferred: Locale): Locale? {
+        fun isSupported(result: Int?): Boolean =
+            result != null &&
+            result != TextToSpeech.LANG_MISSING_DATA &&
+            result != TextToSpeech.LANG_NOT_SUPPORTED
+
+        // 1. Try the preferred locale
+        if (isSupported(tts.setLanguage(preferred))) {
+            return preferred
+        }
+
+        // 2. Try English
+        if (isSupported(tts.setLanguage(Locale.ENGLISH))) {
+            Log.w(tag, "Using English as fallback")
+            return Locale.ENGLISH
+        }
+
+        // 3. Pick the first locale from the TTS engine's available languages (API 21+)
+        val first = tts.availableLanguages?.firstOrNull { isSupported(tts.setLanguage(it)) }
+        if (first != null) {
+            return first
+        }
+
+        return null
     }
 
     /**
@@ -333,45 +465,60 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
      * Handles language fallback and initialization errors.
      */
     private fun configSpeechPlayer() {
-        Log.d(tag, "configSpeechPlayer called")
         try {
-            textToSpeech = TextToSpeech(context) { status ->
-                if (status == TextToSpeech.SUCCESS) {
-                    val vietnameseLocale = Locale("vi", "VN")
-                    val result = textToSpeech?.setLanguage(vietnameseLocale)
+            // Shutdown existing TTS instance if any to prevent resource leaks
+            textToSpeech?.let {
+                try {
+                    it.stop()
+                    it.shutdown()
+                } catch (e: Exception) {
+                    Log.w(tag, "Error shutting down old TTS: ${e.message}")
+                }
+            }
+            isTtsReady = false
 
-                    when (result) {
-                        TextToSpeech.LANG_MISSING_DATA, TextToSpeech.LANG_NOT_SUPPORTED -> {
-                            Log.w(
-                                tag,
-                                "configSpeechPlayer: Vietnamese not fully supported, trying fallback"
-                            )
-                            // Try just Vietnamese without country code
-                            val fallbackResult = textToSpeech?.setLanguage(Locale("vi"))
-                            if (fallbackResult == TextToSpeech.LANG_MISSING_DATA ||
-                                fallbackResult == TextToSpeech.LANG_NOT_SUPPORTED
-                            ) {
-                                Log.e(tag, "configSpeechPlayer: Vietnamese language not available")
-                            }
-                        }
+            textToSpeech = TextToSpeech(context) { status ->
+                if (isDisposed) {
+                    Log.w(tag, "Already disposed, shutting down new TTS")
+                    try {
+                        textToSpeech?.stop()
+                        textToSpeech?.shutdown()
+                    } catch (e: Exception) {
+                        Log.w(tag, "Error shutting down TTS in disposed state: ${e.message}")
+                    }
+                    textToSpeech = null
+                    return@TextToSpeech
+                }
+                if (status == TextToSpeech.SUCCESS) {
+                    val resolvedLocale = resolveAvailableTtsLocale(textToSpeech!!, navigationLanguage)
+                    if (resolvedLocale == null) {
+                        Log.e(tag, "No TTS language available, disabling TTS")
+                        isTtsReady = false
+                        return@TextToSpeech
                     }
                     isTtsReady = true
-                    Log.d(tag, "configSpeechPlayer: TextToSpeech ready")
+                    Log.d(tag, "TextToSpeech ready with locale: $resolvedLocale")
                 } else {
                     Log.e(
                         tag,
-                        "configSpeechPlayer: TextToSpeech initialization failed with status: $status"
+                        "TextToSpeech initialization failed with status: $status"
                     )
                     isTtsReady = false
                 }
             }
 
             // Initialize speech player for navigation SDK
-            val speechPlayerProvider = SpeechPlayerProvider(context, "vi", true)
-            this.speechPlayer = NavigationSpeechPlayer(speechPlayerProvider)
-            Log.d(tag, "configSpeechPlayer: SpeechPlayer initialized")
+            try {
+                speechPlayer?.onDestroy()
+                val speechPlayerProvider = SpeechPlayerProvider(context, "vi", true)
+                this.speechPlayer = NavigationSpeechPlayer(speechPlayerProvider)
+                Log.d(tag, "SpeechPlayer initialized")
+            } catch (e: Exception) {
+                Log.e(tag, "Error creating SpeechPlayer: ${e.message}", e)
+                speechPlayer = null
+            }
         } catch (e: Exception) {
-            Log.e(tag, "configSpeechPlayer: Error creating speech player: ${e.message}", e)
+            Log.e(tag, "Error creating speech player: ${e.message}", e)
             isTtsReady = false
         }
     }
@@ -600,6 +747,10 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
                 }
             }
 
+            "changeNavigationIcon" -> {
+                changeLocationIcon(methodCall, result)
+            }
+
             else -> result.notImplemented()
         }
     }
@@ -716,6 +867,7 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
         tilt = 10000.0
         zoom = 19.0
         isOverviewing = false
+        lastAnnouncedStepDistanceThreshold = Double.MAX_VALUE
         isNavigationCanceled = false
         vietmapGL?.locationComponent?.cameraMode = CameraMode.TRACKING_GPS_NORTH
 
@@ -855,7 +1007,7 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
         if (voiceEnabled != null) {
             voiceInstructionsEnabled = voiceEnabled
             speechPlayer?.let {
-                speechPlayer!!.isMuted = !voiceEnabled
+                it.isMuted = !voiceEnabled
             }
         }
 
@@ -1315,6 +1467,7 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
                 }
                 handleProgressChange(routeProgress, location)
             } catch (e: java.lang.Exception) {
+                Log.e(tag, "Error: ${e.message}", e)
             }
         }
     }
@@ -1354,7 +1507,11 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
 
     override fun userOffRoute(location: Location) {
         if (checkIfUserOffRoute(location)) {
-            speechPlayer!!.onOffRoute()
+            try {
+                speechPlayer?.onOffRoute()
+            } catch (e: Exception) {
+                Log.e(tag, "userOffRoute: Error calling speechPlayer.onOffRoute: ${e.message}", e)
+            }
             PluginUtilities.sendEvent(
                 VietMapEvents.USER_OFF_ROUTE,
                 "{\"latitude\":${location.latitude},\"longitude\":${location.longitude}}"
@@ -1494,7 +1651,7 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
     }
 
     override fun willVoice(announcement: SpeechAnnouncement?): SpeechAnnouncement? {
-        return if (voiceInstructionsEnabled) {
+        return if (voiceInstructionsEnabled && !isMute) {
             PluginUtilities.sendEvent(
                 VietMapEvents.SPEECH_ANNOUNCEMENT,
                 "${announcement?.announcement()}"
@@ -1630,16 +1787,21 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
         }
         disposed = true
         methodChannel.setMethodCallHandler(null)
-        if (voiceInstructionsEnabled) {
-            try {
-                speechPlayer?.onDestroy()
-                textToSpeech?.stop()
-                textToSpeech?.shutdown()
-                textToSpeech = null
-                isTtsReady = false
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
+        // Always clean up voice resources regardless of voiceInstructionsEnabled
+        // to prevent resource leaks when voice was toggled off mid-navigation
+        try {
+            speechPlayer?.onDestroy()
+            speechPlayer = null
+        } catch (e: Exception) {
+            Log.e(tag, "dispose: Error destroying speechPlayer: ${e.message}", e)
+        }
+        try {
+            textToSpeech?.stop()
+            textToSpeech?.shutdown()
+            textToSpeech = null
+            isTtsReady = false
+        } catch (e: Exception) {
+            Log.e(tag, "dispose: Error destroying textToSpeech: ${e.message}", e)
         }
         if (isNavigationInProgress) {
             finishNavigation()
@@ -1752,9 +1914,8 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
      * Uses lastAnnouncedStepDistanceThreshold to prevent duplicate announcements.
      */
     private fun handleProgressChange(routeProgress: RouteProgress, location: Location) {
-        // println("handleProgressChange")
+        if (isNavigationCanceled || isDisposed) return
         if (location.speed < 1) return
-        // println("start handleProgressChange")
 
         val distanceRemainingToNextTurn =
             routeProgress.currentLegProgress()?.currentStepProgress()?.distanceRemaining() ?: return
@@ -1764,7 +1925,7 @@ class FlutterMapViewFactory : PlatformView, MethodCallHandler, OnMapReadyCallbac
 
             // Announce "turn now" only once when crossing the 5m threshold
             if (distanceRemainingToNextTurn < END_STEP_THRESHOLD && lastAnnouncedStepDistanceThreshold >= END_STEP_THRESHOLD) {
-                if (textToSpeech != null && isTtsReady) {
+                if (voiceInstructionsEnabled && !isDisposed && textToSpeech != null && isTtsReady) {
                     Log.d(tag, "handleProgressChange: Triggering 'turn now' announcement")
                     playVoiceAnnouncement(null, routeProgress)
                 }

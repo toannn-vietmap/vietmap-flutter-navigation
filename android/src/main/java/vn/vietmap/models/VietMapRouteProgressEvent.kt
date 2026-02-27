@@ -31,25 +31,28 @@ class VietMapRouteProgressEvent(progress: RouteProgress,location: Location, snap
     private val _location = location
     private val _snappedLocation = snappedLocation
     init {
+        // Safely retrieve banner instructions — may be null or empty on some steps
+        val bannerInstructionsList: List<BannerInstructions>? =
+            progress.currentLegProgress()?.currentStep()?.bannerInstructions()
+                ?.filterIsInstance<BannerInstructions>()
+                ?.takeIf { it.isNotEmpty() }
 
-        val bannerInstructionsList: List<BannerInstructions> =
-            progress.currentLegProgress().currentStep().bannerInstructions() as List<BannerInstructions>
-        currentModifier = bannerInstructionsList?.get(0)?.primary()?.modifier()
-        currentModifierType= bannerInstructionsList?.get(0)?.primary()?.type()
+        val firstBannerPrimary = bannerInstructionsList?.firstOrNull()?.primary()
+
+        currentModifier = firstBannerPrimary?.modifier()
+        currentModifierType = firstBannerPrimary?.type()
+        currentStepInstruction = firstBannerPrimary?.text()
         // val util = RouteUtils()
         // arrived = util.isArrivalEvent(progress) && util.isLastLeg(progress)
+
         distanceRemaining = progress.distanceRemaining().toFloat()
         durationRemaining = progress.durationRemaining()
         distanceTraveled = progress.distanceTraveled().toFloat()
         legIndex = progress.currentLegProgress()?.stepIndex()
-        // stepIndex = progress.stepIndex
-//        val leg = progress.currentLegProgress()?.routeLeg
+
         val leg = progress.currentLeg()
-        if (leg != null)
-            currentLeg = VietMapRouteLeg(leg)
-        currentStepInstruction = bannerInstructionsList?.get(0)
-            ?.primary()
-            ?.text()
+        if (leg != null) currentLeg = VietMapRouteLeg(leg)
+
         currentLegDistanceTraveled = progress.currentLegProgress()?.distanceTraveled()?.toFloat()
         currentLegDistanceRemaining = progress.currentLegProgress()?.distanceRemaining()?.toFloat()
         distanceToNextTurn = progress.stepDistanceRemaining().toFloat()

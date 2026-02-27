@@ -131,7 +131,7 @@ public class Convert {
       return null;
     }
     final List<?> data = toList(o);
-        LatLng[] boundsArray = new LatLng[]{toLatLng(data.get(0)), toLatLng(data.get(1))};
+    LatLng[] boundsArray = new LatLng[] { toLatLng(data.get(0)), toLatLng(data.get(1)) };
     List<LatLng> bounds = Arrays.asList(boundsArray);
     LatLngBounds.Builder builder = new LatLngBounds.Builder();
     builder.includes(bounds);
@@ -297,11 +297,13 @@ public class Convert {
 
   static {
     // === ARRIVE (Đến nơi) ===
+    translationGuide.put("arrive", "Bạn đã đến nơi");
     translationGuide.put("arrive_left", "Điểm đến nằm bên trái");
     translationGuide.put("arrive_right", "Điểm đến nằm bên phải");
     translationGuide.put("arrive_straight", "Điểm đến nằm phía trước");
 
     // === CONTINUE (Tiếp tục) ===
+    translationGuide.put("continue", "Tiếp tục đi vào ");
     translationGuide.put("continue_left", "Đi theo hướng bên trái vào ");
     translationGuide.put("continue_right", "Đi theo hướng bên phải vào ");
     translationGuide.put("continue_straight", "Đi thẳng vào ");
@@ -320,17 +322,22 @@ public class Convert {
     translationGuide.put("turn_slight_left", "Rẽ chếch sang trái vào ");
     translationGuide.put("turn_straight", "Tiếp tục đi thẳng vào ");
 
+    // === TURN - uturn ===
+    translationGuide.put("turn_uturn", "Quay đầu vào ");
+
     // === UTURN (Quay đầu) ===
     translationGuide.put("uturn", "Quay đầu vào ");
     translationGuide.put("uturn_left", "Quay đầu sang trái vào ");
     translationGuide.put("uturn_right", "Quay đầu sang phải vào ");
 
     // === DEPART (Xuất phát) ===
+    translationGuide.put("depart", "Xuất phát vào ");
     translationGuide.put("depart_left", "Xuất phát về hướng trái vào ");
     translationGuide.put("depart_right", "Xuất phát về hướng phải vào ");
     translationGuide.put("depart_straight", "Xuất phát đi thẳng vào ");
 
     // === END OF ROAD (Cuối đường) ===
+    translationGuide.put("end of road", "Tại cuối đường ");
     translationGuide.put("end_of_road_left", "Tại cuối đường rẽ trái vào ");
     translationGuide.put("end_of_road_right", "Tại cuối đường rẽ phải vào ");
     translationGuide.put("end_of_road_straight", "Tại cuối đường đi thẳng vào ");
@@ -374,8 +381,10 @@ public class Convert {
     // === KEEP (Giữ làn) ===
     translationGuide.put("keep_left", "Đi bên trái vào ");
     translationGuide.put("keep_right", "Đi bên phải vào ");
+    translationGuide.put("keep_straight", "Tiếp tục đi thẳng vào ");
 
     // === ROUNDABOUT (Vòng xuyến) ===
+    translationGuide.put("roundabout", "Tại vòng xuyến ");
     translationGuide.put("roundabout_left", "Tại vòng xuyến rẽ trái vào ");
     translationGuide.put("roundabout_right", "Tại vòng xuyến rẽ phải vào ");
     translationGuide.put("roundabout_sharp_left", "Tại vòng xuyến rẽ ngoặt trái vào ");
@@ -385,6 +394,7 @@ public class Convert {
     translationGuide.put("roundabout_straight", "Tại vòng xuyến đi thẳng vào ");
 
     // === ROTARY (Vòng xoay lớn) ===
+    translationGuide.put("rotary", "Tại vòng xoay ");
     translationGuide.put("rotary_left", "Tại vòng xoay rẽ trái vào ");
     translationGuide.put("rotary_right", "Tại vòng xoay rẽ phải vào ");
     translationGuide.put("rotary_sharp_left", "Tại vòng xoay rẽ ngoặt trái vào ");
@@ -394,6 +404,7 @@ public class Convert {
     translationGuide.put("rotary_straight", "Tại vòng xoay đi thẳng vào ");
 
     // === NEW NAME (Đường đổi tên) ===
+    translationGuide.put("new name", "Tiếp tục vào ");
     translationGuide.put("new_name_left", "Tiếp tục sang trái vào ");
     translationGuide.put("new_name_right", "Tiếp tục sang phải vào ");
     translationGuide.put("new_name_sharp_left", "Tiếp tục ngoặt trái vào ");
@@ -406,7 +417,7 @@ public class Convert {
     translationGuide.put("notification_left", "Chú ý bên trái ");
     translationGuide.put("notification_right", "Chú ý bên phải ");
     translationGuide.put("notification_sharp_left", "Chú ý ngoặt trái ");
-    translationGuide.put("notificaiton_sharp_right", "Chú ý ngoặt phải ");
+    translationGuide.put("notification_sharp_right", "Chú ý ngoặt phải ");
     translationGuide.put("notification_slight_left", "Chú ý chếch trái ");
     translationGuide.put("notification_slight_right", "Chú ý chếch phải ");
     translationGuide.put("notification_straight", "Chú ý phía trước ");

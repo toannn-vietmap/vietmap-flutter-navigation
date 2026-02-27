@@ -19,4 +19,5 @@ class MethodChannelEvent {
   static const String queryRenderedFeatures = "queryRenderedFeatures";
   static const String moveCamera = "moveCamera";
   static const String animateCamera = "animateCamera";
+  static const String changeNavigationIcon = "changeNavigationIcon";
 }
